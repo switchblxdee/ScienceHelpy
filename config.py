@@ -23,6 +23,7 @@ class Settings:
     public_url: str = ""
     openrouter_key: str = ""
     openrouter_model: str = DEFAULT_OPENROUTER_MODEL
+    redis_url: str = ""
 
     @property
     def ai_enabled(self) -> bool:
@@ -48,4 +49,5 @@ class Settings:
             public_url=os.getenv("SCIENCEHELPY_PUBLIC_URL", "").rstrip("/"),
             openrouter_key=openrouter_setting("OPENROUTER_API_KEY"),
             openrouter_model=openrouter_setting("OPENROUTER_MODEL") or DEFAULT_OPENROUTER_MODEL,
+            redis_url=os.getenv("SCIENCEHELPY_REDIS_URL", "").strip(),
         )

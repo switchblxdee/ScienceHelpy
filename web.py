@@ -16,8 +16,9 @@ from application import create_services
 from arxiv_import import ArxivNotFound, InvalidReference, arxiv_id, save_arxiv_paper
 from chats import ChatConflict, ChatStore
 from config import Settings
-from library import InvalidPDF, MAX_PDF_BYTES, render_pdf_page
+from library import InvalidPDF, MAX_PDF_BYTES
 from localization import ENGLISH, language, t
+from preview_cache import PreviewCache
 from weekly import WeeklyFeed, save_weekly_paper
 
 
@@ -25,7 +26,8 @@ def create_app(settings: Settings | None = None):
     settings = settings or Settings.from_env()
     library, research, events = create_services(settings)
     feed = WeeklyFeed(settings.events_db.with_name("weekly-papers.json"))
-    chats = ChatStore(settings.events_db.with_name("chats.sqlite3"))
+    chats = ChatStore(settings.events_db.with_name("chats.sqlite3"), events)
+    previews = PreviewCache(settings.redis_url)
     app = Flask(__name__)
     hosts = ["localhost", "127.0.0.1", "[::1]"]
     if settings.public_url:
@@ -191,10 +193,11 @@ def create_app(settings: Settings | None = None):
         if request.if_none_match.contains_weak(etag):
             response = Response(status=304)
         else:
-            data = render_pdf_page(path, number, etag)
+            data, cache_status = previews.get(path, number, etag)
             if data is None:
                 raise NotFound
             response = Response(data, mimetype="image/png")
+            response.headers["X-Preview-Cache"] = cache_status
         response.set_etag(etag)
         response.cache_control.private = True
         response.cache_control.no_cache = True
@@ -211,7 +214,6 @@ def create_app(settings: Settings | None = None):
         if not library.pdf_path(name):
             return jsonify(error=t("Статья больше не доступна.")), 404
         thread = chats.create(chat_owner(), name)
-        events.publish("conversationStarted", conversation_id=thread["id"])
         return jsonify(thread), 201
 
     @app.get("/api/chats/<name>/<thread_id>")
@@ -240,11 +242,9 @@ def create_app(settings: Settings | None = None):
         result = research.ask(question, thread_id, name, history)
         reply = {key: result[key] for key in ("answer", "sources", "mode", "warning")}
         try:
-            saved = chats.append(owner, name, thread_id, revision, question, reply)
+            saved = chats.append(owner, name, thread_id, revision, question, reply, question_id=result["question_id"])
         except ChatConflict:
             return jsonify(error=t("В чате есть новое сообщение. Обновили историю, отправь вопрос снова.")), 409
-        events.publish("answerProvided", conversation_id=thread_id,
-                       question_id=result["question_id"], mode=result["mode"])
         return jsonify(saved), 201
 
     @app.get("/papers/<name>")

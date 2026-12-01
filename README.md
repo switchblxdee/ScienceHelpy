@@ -62,3 +62,5 @@ python -m unittest discover -s tests -v
 ```
 
 [Каталог бизнес-событий и запуск модуля доставки](docs/event-streams.md).
+
+Задания курса: [каталог потоков](docs/event_catalog.md), [outbox, relay и DLQ](docs/event-streams.md), [замер Redis](docs/redis-benchmark.md).

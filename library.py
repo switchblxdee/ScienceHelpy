@@ -54,6 +54,7 @@ class Page:
 class IndexedPaper:
     paper: Paper
     pages: tuple[Page, ...]
+    content_version: str
 
 
 def read_pdf(data: bytes, name: str, metadata: tuple[str, str, str] = EMPTY_METADATA, *, index: bool = True) -> IndexedPaper:
@@ -80,7 +81,7 @@ def read_pdf(data: bytes, name: str, metadata: tuple[str, str, str] = EMPTY_META
                               authors[:300], len(document), arxiv_id)
         except (pymupdf.FileDataError, RuntimeError) as error:
             raise InvalidPDF("Не удалось прочитать PDF.") from error
-    return IndexedPaper(paper, tuple(pages))
+    return IndexedPaper(paper, tuple(pages), sha256(data).hexdigest() if index else "")
 
 
 def first_page_title(page: pymupdf.Page) -> str:
@@ -197,12 +198,12 @@ class Library:
             return [entry for name in names if (entry := self.get(name)) is not None]
 
     def _record_preparation(self, entry: IndexedPaper) -> None:
-        name = entry.paper.file
+        fields = {"paper_file": entry.paper.file, "entity_version": entry.content_version}
         if entry.pages:
-            self.events.publish("paperContentPrepared", paper_file=name)
-            self.events.publish("paperMadeSearchable", paper_file=name)
+            self.events.publish("paperContentPrepared", **fields)
+            self.events.publish("paperMadeSearchable", **fields)
         else:
-            self.events.publish("paperPreparationFailed", paper_file=name, reason="no_text")
+            self.events.publish("paperPreparationFailed", **fields, reason="no_text")
 
     def add(self, data: bytes, name: str | None = None,
             metadata: tuple[str, str, str] | None = None) -> tuple[Paper, bool]:
@@ -225,7 +226,7 @@ class Library:
                 raise
             info = path.stat()
             self._cache[name] = ((info.st_mtime_ns, info.st_size), entry)
-            self.events.publish("paperAddedToLibrary", paper_file=name)
+            self.events.publish("paperAddedToLibrary", paper_file=name, entity_version=entry.content_version)
             self._record_preparation(entry)
             return entry.paper, True
 

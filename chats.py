@@ -7,14 +7,17 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from event_delivery import EventStore
+
 
 class ChatConflict(RuntimeError):
     """A newer turn was saved after the current thread was read."""
 
 
 class ChatStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, events: EventStore | None = None):
         self.path = path
+        self.events = events
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             db.executescript("""
@@ -38,10 +41,16 @@ class ChatStore:
             """)
 
     @contextmanager
-    def _connect(self):
+    def _connect(self, *, write=False):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys = ON")
+            if write and self.events:
+                db.execute("ATTACH DATABASE ? AS delivery", (str(self.events.path.resolve()),))
+                for schema in ("main", "delivery"):
+                    if db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete":
+                        raise RuntimeError("Transactional outbox requires SQLite DELETE journals")
+                    db.execute(f"PRAGMA {schema}.synchronous = FULL")
             yield db
 
     def list(self, owner: str, paper: str) -> list[dict]:
@@ -55,11 +64,14 @@ class ChatStore:
 
     def create(self, owner: str, paper: str) -> dict:
         thread = {"id": uuid4().hex, "title": "Новый чат", "updated_at": now(), "revision": 0}
-        with self._connect() as db:
+        with self._connect(write=True) as db:
             db.execute(
                 "INSERT INTO threads (id, owner, paper, title, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (thread["id"], owner, paper, thread["title"], thread["updated_at"]),
             )
+            if self.events:
+                self.events.enqueue(db, "delivery", "conversationStarted",
+                                    conversation_id=thread["id"], entity_version=0)
         return {**thread, "turns": []}
 
     def get(self, owner: str, paper: str, thread_id: str, recent: int | None = None) -> dict | None:
@@ -86,12 +98,12 @@ class ChatStore:
         return {**thread, "turns": [decode_turn(row) for row in rows]}
 
     def append(self, owner: str, paper: str, thread_id: str, revision: int,
-               question: str, reply: dict) -> dict:
+               question: str, reply: dict, *, question_id: str | None = None) -> dict:
         title = " ".join(question.split())
         if len(title) > 76:
             title = title[:75] + "…"
         updated_at = now()
-        with self._connect() as db:
+        with self._connect(write=True) as db:
             row = db.execute(
                 "UPDATE threads SET revision = revision + 1, "
                 "title = CASE WHEN revision = 0 THEN ? ELSE title END, updated_at = ? "
@@ -105,6 +117,10 @@ class ChatStore:
                 "INSERT INTO turns (thread_id, position, question, reply) VALUES (?, ?, ?, ?)",
                 (thread_id, row["revision"], question, json.dumps(reply, ensure_ascii=False)),
             )
+            if self.events:
+                self.events.enqueue(db, "delivery", "answerProvided", conversation_id=thread_id,
+                                    question_id=question_id, mode=reply["mode"],
+                                    entity_version=row["revision"])
         return {**row, "turn": {"question": question, **reply}}
 
 

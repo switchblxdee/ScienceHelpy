@@ -8,6 +8,7 @@ services:
     environment:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENROUTER_MODEL: ${OPENROUTER_MODEL:-nvidia/nemotron-3-ultra-550b-a55b:free}
+      SCIENCEHELPY_REDIS_URL: ${SCIENCEHELPY_REDIS_URL-redis://redis:6379/0}
       GROQ_API: ${GROQ_API:-}
       MODEL_NAME: ${MODEL_NAME:-llama-3.3-70b-versatile}
       TAVILY_API: ${TAVILY_API:-}
@@ -24,6 +25,27 @@ services:
     command: ["python", "-m", "weekly", "--watch"]
     volumes:
       - data:/data
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+  relay:
+    image: sciencehelpy:local
+    build: .
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+    command: ["python", "-m", "event_delivery.worker", "--db", "/data/events.sqlite3", "relay"]
+    volumes:
+      - data:/data
+  receiver:
+    image: sciencehelpy:local
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "event_delivery.worker", "--db", "/data/events.sqlite3", "receiver"]
+    volumes:
+      - data:/data
+
 volumes:
   papers:
   data:

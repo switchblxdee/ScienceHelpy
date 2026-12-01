@@ -59,7 +59,7 @@ class CatalogFeaturesTest(unittest.TestCase):
             self.assertFalse(parse.call_args.kwargs["index"])
         response = self.client.get("/papers/paper.pdf/page/1.png")
         self.assertEqual(response.status_code, 200)
-        with patch("web.render_pdf_page") as render:
+        with patch("preview_cache.render_pdf_page") as render:
             repeated = self.client.get("/papers/paper.pdf/page/1.png", headers={"If-None-Match": response.headers["ETag"]})
             self.assertEqual(repeated.status_code, 304)
             render.assert_not_called()
