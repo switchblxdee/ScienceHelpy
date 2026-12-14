@@ -1,3 +1,8 @@
+x-catalog-env: &catalog-env
+  SCIENCEHELPY_POSTGRES_DSN: "host=postgres dbname=sciencehelpy user=sciencehelpy"
+  PGPASSWORD: ${SCIENCEHELPY_DB_PASSWORD:-local-sciencehelpy}
+  SCIENCEHELPY_VIEWS_REDIS_URL: redis://views:6379/0
+
 services:
   web:
     image: sciencehelpy:local
@@ -6,7 +11,9 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      <<: *catalog-env
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      SCIENCEHELPY_REMOTE_RAG: ${SCIENCEHELPY_REMOTE_RAG:-1}
       OPENROUTER_MODEL: ${OPENROUTER_MODEL:-nvidia/nemotron-3-ultra-550b-a55b:free}
       SCIENCEHELPY_REDIS_URL: ${SCIENCEHELPY_REDIS_URL-redis://redis:6379/0}
       GROQ_API: ${GROQ_API:-}
@@ -17,6 +24,40 @@ services:
       SCIENCEHELPY_OLLAMA_URL: ${SCIENCEHELPY_OLLAMA_URL:-http://127.0.0.1:11434}
     volumes:
       - papers:/app/pdfs
+      - data:/data
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sciencehelpy
+      POSTGRES_USER: sciencehelpy
+      POSTGRES_PASSWORD: ${SCIENCEHELPY_DB_PASSWORD:-local-sciencehelpy}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sciencehelpy -d sciencehelpy"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  views:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "32mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - view-buffer:/data
+  catalog:
+    image: sciencehelpy:local
+    build: .
+    restart: unless-stopped
+    environment: *catalog-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      views:
+        condition: service_started
+    command: ["python", "-m", "catalog_store", "watch"]
+    volumes:
+      - papers:/app/pdfs:ro
       - data:/data
   weekly:
     image: sciencehelpy:local
@@ -47,5 +88,7 @@ services:
       - data:/data
 
 volumes:
+  postgres-data:
+  view-buffer:
   papers:
   data:

@@ -30,10 +30,10 @@
       <nav class="index-panel" aria-label="{{ t('Разделы') }}">
         <h2>{{ t('Указатель') }}</h2>
         <ul>
+          <li><a href="{{ url_for('articles') }}" data-discover>{{ t('Все статьи') }}</a></li>
           <li><a href="#weekly">{{ t('Подборка недели') }}</a></li>
           <li><a href="#library">{{ t('Моя библиотека') }}</a></li>
         </ul>
-        <button type="button" class="button outline index-upload" data-upload>{{ t('Добавить PDF') }}</button>
       </nav>
       <div class="plot-plate" aria-hidden="true">
         <canvas class="archive-wave" width="166" height="88"></canvas>
@@ -48,7 +48,15 @@
 
       <div class="catalog-toolbar">
         <label for="catalog-filter">{{ t('Поиск по каталогу') }}</label>
-        <input id="catalog-filter" class="search" type="search" placeholder="{{ t('Название, автор или arXiv ID') }}">
+        <input id="catalog-filter" aria-describedby="catalog-hint" class="search" type="search" maxlength="160" {% if indexed_search %}data-indexed{% endif %} placeholder="{{ t('Название, автор или arXiv ID') }}">
+        <a class="button primary discover-link" data-discover href="{{ url_for('articles') }}">
+          <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true" viewBox="0 0 20 20"><circle cx="8" cy="8" r="6"/><path d="M12.5 12.5L18 18"/></svg>
+          {{ t('Все статьи') }}
+        </a>
+        <div class="catalog-help" hidden>
+          <p id="catalog-hint" class="notice">{{ t('Enter или «Все статьи» — поиск во внешних каталогах') }}</p>
+          <div id="report-suggestions" role="status" hidden></div>
+        </div>
         <input id="pdf" type="file" accept=".pdf,application/pdf" hidden>
         <p id="upload-status" class="notice" role="status" hidden></p>
       </div>

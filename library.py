@@ -1,11 +1,9 @@
-"""Local PDF library and page-level text search."""
+"""Local PDF library, structured text extraction and previews."""
 
-from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 import json
-from math import log
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
@@ -14,24 +12,16 @@ from threading import RLock
 import pymupdf
 
 from event_delivery import EventStore
+import retrieval
 
 MAX_PDF_BYTES = 25 * 1024 * 1024
 MAX_PAGES = 300
 PDF_LOCK = RLock()  # PyMuPDF does not support concurrent calls from threads.
 EMPTY_METADATA = ("", "", "")
-STOP_WORDS = set(
-    "the and for are with what how does this that which from was were "
-    "как что это для где чем или его она они при этих этой".split()
-)
 
 
 class InvalidPDF(ValueError):
     pass
-
-
-def tokens(value: str):
-    return [word for word in re.findall(r"[^\W_]+", value.casefold())
-            if len(word) > 2 and word not in STOP_WORDS]
 
 
 @dataclass(frozen=True)
@@ -47,7 +37,6 @@ class Paper:
 class Page:
     number: int
     text: str
-    words: Counter
 
 
 @dataclass(frozen=True)
@@ -68,10 +57,9 @@ def read_pdf(data: bytes, name: str, metadata: tuple[str, str, str] = EMPTY_META
                 meta = document.metadata or {}
                 pages = []
                 for number, page in enumerate(document if index else (), 1):
-                    content = " ".join(page.get_text(sort=True).split())
-                    words = Counter(tokens(content))
-                    if words:
-                        pages.append(Page(number, content, words))
+                    content = page_text(page)
+                    if any(c.isalpha() for c in content):
+                        pages.append(Page(number, content))
                 title_hint, author_hint, arxiv_id = metadata
                 title = title_hint or " ".join((meta.get("title") or "").split())
                 if not title or title.lower().startswith("arxiv:"):
@@ -82,6 +70,23 @@ def read_pdf(data: bytes, name: str, metadata: tuple[str, str, str] = EMPTY_META
         except (pymupdf.FileDataError, RuntimeError) as error:
             raise InvalidPDF("Не удалось прочитать PDF.") from error
     return IndexedPaper(paper, tuple(pages), sha256(data).hexdigest() if index else "")
+
+
+def page_text(page: pymupdf.Page) -> str:
+    """Preserve native block order so two columns do not get read across rows."""
+    flags = pymupdf.TEXTFLAGS_BLOCKS & ~pymupdf.TEXT_PRESERVE_LIGATURES & ~pymupdf.TEXT_PRESERVE_IMAGES
+    paragraphs = []
+    for block in page.get_text("blocks", flags=flags):
+        if block[6] != 0:
+            continue
+        text = block[4].replace("\u200b", "").replace("\x00", " ")
+        # Restore words split by a line break, keeping compound forms such as left-to-right.
+        text = re.sub(r"(\w+-\w+-)\s*\n(?=\w)", r"\1", text)
+        text = re.sub(r"(?<=[a-zа-яё])[-\u00ad][ \t]*\n(?=[a-zа-яё])", "", text)
+        text = " ".join(text.split())
+        if text and not (text.isdecimal() and block[1] > page.rect.height * 0.9):
+            paragraphs.append(text)
+    return "\n\n".join(paragraphs)
 
 
 def first_page_title(page: pymupdf.Page) -> str:
@@ -136,6 +141,21 @@ class Library:
             pass
         return EMPTY_METADATA
 
+    @staticmethod
+    def _version(path: Path):
+        info = path.stat()
+        try:
+            meta = path.with_suffix(".meta.json").lstat()
+            sidecar = (meta.st_ino, meta.st_mtime_ns, meta.st_size)
+        except FileNotFoundError:
+            sidecar = None
+        return info.st_ino, info.st_mtime_ns, info.st_size, sidecar
+
+    @staticmethod
+    def opening_text(path: Path) -> str:
+        with PDF_LOCK, pymupdf.open(path) as document:
+            return " ".join(document[0].get_text(sort=True).replace("\x00", " ").split())[:3000]
+
     def get(self, name: str) -> IndexedPaper | None:
         with self._lock:
             path = self.pdf_path(name)
@@ -143,10 +163,9 @@ class Library:
                 self._cache.pop(name, None)
                 return None
             try:
-                info = path.stat()
+                version = self._version(path)
             except OSError:
                 return None
-            version = (info.st_mtime_ns, info.st_size)
             cached = self._cache.get(name)
             if cached is not None and cached[0] == version:
                 return cached[1]
@@ -168,8 +187,7 @@ class Library:
             if path is None:
                 return None
             try:
-                info = path.stat()
-                version = (info.st_mtime_ns, info.st_size)
+                version = self._version(path)
                 indexed = self._cache.get(name)
                 if indexed is not None and indexed[0] == version and indexed[1] is not None:
                     return indexed[1].paper
@@ -224,31 +242,36 @@ class Library:
             except (InvalidPDF, OSError) as error:
                 self.events.publish("paperImportFailed", paper_file=name, reason=type(error).__name__)
                 raise
-            info = path.stat()
-            self._cache[name] = ((info.st_mtime_ns, info.st_size), entry)
+            self._cache[name] = (self._version(path), entry)
             self.events.publish("paperAddedToLibrary", paper_file=name, entity_version=entry.content_version)
             self._record_preparation(entry)
             return entry.paper, True
 
-    def search(self, query: str, file: str | None = None, limit: int = 5) -> list[dict]:
-        terms = set(tokens(query))
-        if not terms:
-            return []
-        entries = [self.get(file)] if file else self.entries()
-        pages = [(entry.paper, page) for entry in entries if entry for page in entry.pages]
-        frequency = Counter(term for _, page in pages for term in terms if term in page.words)
-        ranked = []
-        for paper, page in pages:
-            score = sum((1 + log(page.words[term])) * log(1 + len(pages) / frequency[term])
-                        for term in terms if term in page.words)
-            if score:
-                ranked.append((score, paper, page))
-        ranked.sort(key=lambda result: (-result[0], result[1].file, result[2].number))
-        return [
-            {"file": paper.file, "title": paper.title, "page": page.number,
-             "text": excerpt(page.text, terms)}
-            for _, paper, page in ranked[:limit]
-        ]
+    def search(self, query: str | tuple[str, ...], file: str | None = None, limit: int = 5,
+               *, remote=None) -> list[dict]:
+        queries = (query,) if isinstance(query, str) else query
+        if file:
+            entry = self.get(file)
+            return retrieval.search([entry], queries, limit, remote) if entry else []
+        # Never pass the entire library to a remote service.
+        return retrieval.search(self.entries(), queries, limit)
+
+    def page_sizes(self, paper: Paper) -> list[tuple[int, int]]:
+        """Reserve the right space for each sheet before loading any previews."""
+        fallback = (700, 990)
+        path = self.pdf_path(paper.file)
+        if path is not None:
+            try:
+                with PDF_LOCK, pymupdf.open(path) as doc:
+                    if len(doc) == paper.page_count and not doc.needs_pass:
+                        sizes = []
+                        for page in doc:
+                            rect = page.rect
+                            sizes.append((max(1, round(rect.width)), max(1, round(rect.height))))
+                        return sizes
+            except (OSError, RuntimeError, ValueError, OverflowError, pymupdf.FileDataError):
+                pass
+        return [fallback] * paper.page_count
 
     def page_preview(self, name: str, number: int) -> tuple[Path, str] | None:
         path = self.pdf_path(name)
@@ -266,7 +289,7 @@ class Library:
             return []
         return [
             {"file": file, "title": entry.paper.title, "page": page.number,
-             "text": excerpt(page.text, set(), 1600)}
+             "text": page.text[:1600] + ("…" if len(page.text) > 1600 else "")}
             for page in entry.pages[:3]
         ]
 
@@ -274,23 +297,25 @@ class Library:
 @lru_cache(maxsize=32)
 def render_pdf_page(path: Path, number: int, revision: str) -> bytes | None:
     """The revision in the cache key invalidates previews when the PDF changes."""
+    return _render_page(path, number, 2, 1400)
+
+
+@lru_cache(maxsize=4)
+def render_pdf_detail(path: Path, number: int, revision: str) -> bytes | None:
+    """Keep only a few enlarged pages without displacing normal previews."""
+    return _render_page(path, number, 4, 3200)
+
+
+def _render_page(path: Path, number: int, density: int, max_edge: int) -> bytes | None:
     try:
         with PDF_LOCK, pymupdf.open(path) as doc:
             if doc.needs_pass or number > len(doc):
                 return None
             page = doc[number - 1]
-            scale = min(2, 1400 / max(page.rect.width, page.rect.height, 1))
+            scale = min(density, max_edge / max(page.rect.width, page.rect.height, 1))
             return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes("png")
     except (OSError, RuntimeError, pymupdf.FileDataError):
         return None
-
-
-def excerpt(value: str, terms: set[str], length: int = 880) -> str:
-    match = next((match for match in re.finditer(r"[^\W_]+", value)
-                  if match.group().casefold() in terms), None)
-    start = max(0, match.start() - 180) if match else 0
-    end = start + length
-    return ("…" if start else "") + value[start:end] + ("…" if end < len(value) else "")
 
 
 def atomic_write(path: Path, data: bytes) -> None:

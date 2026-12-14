@@ -1,0 +1,19 @@
+{"total": 5, "indexed": 5, "removed": 0, "rebuild_ms": 71.96, "pg": 160002, "redis": "7.2.12"}
+{"run": 1, "api": "local", "rows": 5, "queries": 70, "p50_ms": 0.177, "p95_ms": 0.206}
+{"run": 2, "api": "local", "rows": 5, "queries": 70, "p50_ms": 0.181, "p95_ms": 0.223}
+{"run": 3, "api": "local", "rows": 5, "queries": 70, "p50_ms": 0.177, "p95_ms": 0.214}
+{"run": 1, "api": "postgres", "rows": 5, "queries": 70, "p50_ms": 0.193, "p95_ms": 0.217}
+{"run": 2, "api": "postgres", "rows": 5, "queries": 70, "p50_ms": 0.192, "p95_ms": 0.213}
+{"run": 3, "api": "postgres", "rows": 5, "queries": 70, "p50_ms": 0.194, "p95_ms": 0.225}
+{"run": 1, "mode": "literal", "rows": 10006, "queries": 70, "p50_ms": 2.888, "p95_ms": 3.369, "blocks_hit": 5005, "blocks_read": 0, "top3": {"attention": ["1.pdf"], "transfomers": [], "1706.03762": ["1.pdf"], "residual learning": ["2.pdf"], "sequence transduction": [], "нейронные сети": [], "zzznomatch": []}}
+{"run": 1, "mode": "indexed", "rows": 10006, "queries": 70, "p50_ms": 0.208, "p95_ms": 0.277, "blocks_hit": 371, "blocks_read": 0, "top3": {"attention": ["1.pdf", "4.pdf"], "transfomers": ["4.pdf"], "1706.03762": ["1.pdf"], "residual learning": ["2.pdf"], "sequence transduction": ["1.pdf"], "нейронные сети": ["ru.pdf"], "zzznomatch": []}}
+{"run": 1, "buffered": false, "opens": 1000, "total_ms": 34.93, "upserts": 1000}
+{"run": 1, "buffered": true, "opens": 1000, "total_ms": 12.82, "upserts": 1}
+{"run": 2, "mode": "indexed", "rows": 10006, "queries": 70, "p50_ms": 0.203, "p95_ms": 0.277, "blocks_hit": 371, "blocks_read": 0, "top3": {"attention": ["1.pdf", "4.pdf"], "transfomers": ["4.pdf"], "1706.03762": ["1.pdf"], "residual learning": ["2.pdf"], "sequence transduction": ["1.pdf"], "нейронные сети": ["ru.pdf"], "zzznomatch": []}}
+{"run": 2, "mode": "literal", "rows": 10006, "queries": 70, "p50_ms": 2.854, "p95_ms": 3.156, "blocks_hit": 5005, "blocks_read": 0, "top3": {"attention": ["1.pdf"], "transfomers": [], "1706.03762": ["1.pdf"], "residual learning": ["2.pdf"], "sequence transduction": [], "нейронные сети": [], "zzznomatch": []}}
+{"run": 2, "buffered": true, "opens": 1000, "total_ms": 14.31, "upserts": 1}
+{"run": 2, "buffered": false, "opens": 1000, "total_ms": 37.83, "upserts": 1000}
+{"run": 3, "mode": "literal", "rows": 10006, "queries": 70, "p50_ms": 2.998, "p95_ms": 3.5, "blocks_hit": 5005, "blocks_read": 0, "top3": {"attention": ["1.pdf"], "transfomers": [], "1706.03762": ["1.pdf"], "residual learning": ["2.pdf"], "sequence transduction": [], "нейронные сети": [], "zzznomatch": []}}
+{"run": 3, "mode": "indexed", "rows": 10006, "queries": 70, "p50_ms": 0.231, "p95_ms": 0.311, "blocks_hit": 371, "blocks_read": 0, "top3": {"attention": ["1.pdf", "4.pdf"], "transfomers": ["4.pdf"], "1706.03762": ["1.pdf"], "residual learning": ["2.pdf"], "sequence transduction": ["1.pdf"], "нейронные сети": ["ru.pdf"], "zzznomatch": []}}
+{"run": 3, "buffered": false, "opens": 1000, "total_ms": 34.36, "upserts": 1000}
+{"run": 3, "buffered": true, "opens": 1000, "total_ms": 13.78, "upserts": 1}

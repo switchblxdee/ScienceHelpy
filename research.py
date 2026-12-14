@@ -3,23 +3,16 @@
 import json
 import logging
 import re
-from threading import local
 from urllib.parse import urlsplit
 from uuid import uuid4
-
-import requests
 
 from config import Settings
 from event_delivery import EventStore
 from library import Library
+from model_api import OpenRouterRAG, ProviderError, post_json
 
 
 logger = logging.getLogger(__name__)
-_connections = local()
-
-
-class ProviderError(RuntimeError):
-    pass
 
 
 SOCIAL = re.compile(
@@ -32,20 +25,67 @@ SOCIAL = re.compile(
 )
 
 
+# Only an explicit reference to the open paper can bypass a failed classifier.
+PAPER_REFERENCE = re.compile(
+    r"\b(?:(?:в |из |по )?(?:этой|данной|выбранной) статье\b|(?:этой|данной) статьи\b|"
+    r"эту статью\b|(?:this|the selected) (?:paper|article)\b)", re.I,
+)
+
+# Recognize the built-in prompts without an extra model round trip.
+SUMMARY = ("What is the central contribution of this research?", "abstract introduction аннотация введение")
+METHOD = ("How does the proposed method work?", "method methodology approach метод подход")
+RESULTS = ("What did the experiments demonstrate?", "results experiments evaluation результаты эксперименты")
+PAPER_PROMPTS = {
+    "о чем эта статья": SUMMARY,
+    "о чем статья": SUMMARY,
+    "в чем основная идея метода": METHOD,
+    "какие результаты получили авторы": RESULTS,
+    "what is this paper about": SUMMARY,
+    "summarize this paper": SUMMARY,
+    "what is the main idea of the method in this paper": METHOD,
+    "what results did the authors report in this paper": RESULTS,
+    "what are the results in this paper": RESULTS,
+}
+
+
+def search_queries(question: str, rewrites: tuple[str, ...]) -> tuple[str, ...]:
+    """The original question always participates, even when a rewrite succeeds."""
+    queries = {}
+    for value in (question, *rewrites):
+        text = " ".join(value.split())
+        key = text.casefold().rstrip("?!.,… ")
+        if key:
+            queries.setdefault(key, text)
+    return tuple(queries.values())[:3]
+
+
+def recent_history(history: tuple[tuple[str, str], ...], budget: int = 4800) -> list:
+    """Keep the latest exchange intact before spending space on older context."""
+    recent = []
+    for question, answer in reversed(history[-3:]):
+        question, answer = question[:1500], answer[:2500]
+        if len(question) + len(answer) > budget:
+            break
+        recent.append((question, answer))
+        budget -= len(question) + len(answer)
+    return recent[::-1]
+
+
 class Research:
     def __init__(self, settings: Settings, library: Library, events: EventStore):
         self.settings = settings
         self.library = library
         self.events = events
+        self.remote = OpenRouterRAG(settings.openrouter_key) if settings.hybrid_enabled else None
 
     def ask(self, question: str, conversation_id: str, file: str | None = None,
             history: tuple[tuple[str, str], ...] = ()) -> dict:
         ids = {"conversation_id": conversation_id, "question_id": str(uuid4())}
         self.events.publish("questionSubmitted", **ids)
-        article_question, keywords = self._route(question, file, history)
+        article_question, rewrites = self._route(question, file, history)
         sources, warning = [], ""
         if article_question:
-            sources, warning = self._find_sources(question, file, history, keywords, ids)
+            sources, warning = self._find_sources(question, file, rewrites, ids)
 
         answer = ("По этому запросу источники не найдены. Попробуйте ключевые слова на языке статьи."
                   if article_question else
@@ -66,21 +106,16 @@ class Research:
         return {"answer": answer, "sources": sources, "mode": mode, "warning": warning, **ids}
 
     def _route(self, question: str, file: str | None,
-               history: tuple[tuple[str, str], ...]) -> tuple[bool, str]:
+               history: tuple[tuple[str, str], ...]) -> tuple[bool, tuple[str, ...]]:
         if SOCIAL.fullmatch(question.strip().rstrip("!?.,…").strip()):
-            return False, ""
-        if not file or not self.settings.ai_enabled:
-            return True, ""
-        normalized = question.strip().lower().rstrip("!?.,…")
-        if normalized in {"what is this paper about", "summarize this paper"}:
-            return True, "abstract introduction"
-        # Direct English citations can use the original search terms immediately.
-        if not re.search(r"[^\x00-\x7f]", question) and re.match(
-            r"(?:what|which|how|why|where|when|explain|describe|find|show)\b.*"
-            r"\b(?:in|from|according to) (?:this|the selected) (?:paper|article)\b",
-            question, re.IGNORECASE,
-        ):
-            return True, ""
+            return False, ()
+        if not file:
+            return True, ()
+        normalized = " ".join(question.casefold().replace("ё", "е").split()).rstrip("!?.,…").strip()
+        if normalized in PAPER_PROMPTS:
+            return True, PAPER_PROMPTS[normalized]
+        if not self.settings.ai_enabled:
+            return True, ()
         messages = [
             {"role": "system", "content":
              "Decide whether the CURRENT message needs evidence from the selected research paper. "
@@ -90,37 +125,42 @@ class Research:
              "mixing small talk with a paper request is article. Choose chat for greetings, "
              "thanks, questions about the assistant (e.g. who made you), or standalone topics "
              "the user asks about without tying them to this paper or a previous paper answer. "
-             "Use recent dialogue only to resolve references. For article, give up to eight "
-             "English retrieval terms. Return only JSON: "
-             '{"intent":"article","keywords":"terms"} or {"intent":"chat","keywords":""}.'},
+             "Use the recent dialogue to resolve references. For article, produce two concise "
+             "standalone search queries. First rewrite the question in English, resolving pronouns "
+             "and preserving proper names, numbers and constraints. Second give complementary "
+             "technical keywords, synonyms and acronym expansions without inventing results. "
+             "Return only JSON: "
+             '{"intent":"article","queries":["standalone question","alternative terms"]} '
+             'or {"intent":"chat","queries":[]}'},
             {"role": "user", "content": json.dumps({
-                "recent_dialogue": [(q, a[:500]) for q, a in history[-2:]],
+                "recent_dialogue": [(q[:500], a[:500]) for q, a in history[-2:]],
                 "current_message": question,
             }, ensure_ascii=False)},
         ]
         try:
-            decision = json.loads(self._chat(messages, 120))
+            raw = self._chat(messages, 220)
+            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.I | re.S)
+            decision = json.loads(fenced[1] if fenced else raw)
             if isinstance(decision, dict):
                 if decision.get("intent") == "chat":
-                    return False, ""
+                    return False, ()
                 if decision.get("intent") == "article":
-                    keywords = decision.get("keywords")
-                    return True, keywords[:300] if isinstance(keywords, str) else ""
+                    queries = decision.get("queries", [decision.get("keywords")])
+                    if not isinstance(queries, list):
+                        queries = []
+                    return True, tuple(q[:300] for q in queries[:2] if isinstance(q, str) and q.strip())
         except (ProviderError, ValueError):
             pass
-        # Do not attach PDF text to an unclassified message.
-        return False, ""
+        # Ambiguous messages and ordinary chat must not trigger indexing.
+        return bool(PAPER_REFERENCE.search(normalized)), ()
 
     def _find_sources(self, question: str, file: str | None,
-                      history: tuple[tuple[str, str], ...], keywords: str,
+                      rewrites: tuple[str, ...],
                       ids: dict) -> tuple[list[dict], str]:
         self.events.publish("sourceSearchRequested", **ids)
         try:
-            sources = self.library.search(keywords or question, file)
-            if not sources and keywords:
-                sources = self.library.search(question, file)
-            if file and not sources and history:
-                sources = self.library.search(history[-1][0], file)
+            queries = search_queries(question, rewrites)
+            sources = self.library.search(queries, file, remote=self.remote if file else None)
             if file and not sources and self.settings.ai_enabled:
                 sources = self.library.overview(file)
         except Exception:
@@ -180,7 +220,7 @@ class Research:
                           "Это обычный диалог. Не опирайся на статью или прежние цитаты, не указывай страницы. "
                           "Отвечай на общий вопрос прямо."),
         }]
-        for earlier_question, earlier_answer in history:
+        for earlier_question, earlier_answer in recent_history(history):
             messages.extend([
                 {"role": "user", "content": earlier_question},
                 {"role": "assistant", "content": earlier_answer},
@@ -230,19 +270,3 @@ def safe_link(url: str) -> bool:
         return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
     except ValueError:
         return False
-
-
-def post_json(url: str, key: str, payload: dict, timeout: tuple[int, int] = (5, 30)) -> dict:
-    try:
-        if not hasattr(_connections, "session"):
-            _connections.session = requests.Session()
-        response = _connections.session.post(url, headers={"Authorization": f"Bearer {key}"} if key else {},
-                                 json=payload, timeout=timeout, allow_redirects=False)
-        if response.status_code != 200:
-            raise ProviderError(f"Provider returned HTTP {response.status_code}")
-        result = response.json()
-    except (requests.RequestException, ValueError) as error:
-        raise ProviderError("Provider request failed") from error
-    if not isinstance(result, dict):
-        raise ProviderError("Invalid provider response")
-    return result

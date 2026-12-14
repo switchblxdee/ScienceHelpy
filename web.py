@@ -4,21 +4,26 @@ from dataclasses import asdict
 import re
 from secrets import token_hex
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import requests
 
 from flask import Flask, Response, g, jsonify, redirect, render_template, request, send_from_directory, url_for
+from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.exceptions import NotFound, RequestEntityTooLarge
 
 from application import create_services
 from arxiv_import import ArxivNotFound, InvalidReference, arxiv_id, save_arxiv_paper
 from chats import ChatConflict, ChatStore
 from config import Settings
+from discovery import Discovery, Hit, SITES, arxiv_ref, group_titles, normalize
+from model_reports import REPORTS, model_query
+from paper_access import NoFullText, filename, import_paper
 from library import InvalidPDF, MAX_PDF_BYTES
 from localization import ENGLISH, language, t
 from preview_cache import PreviewCache
+from search_spelling import spelling
 from weekly import WeeklyFeed, save_weekly_paper
 
 
@@ -28,7 +33,13 @@ def create_app(settings: Settings | None = None):
     feed = WeeklyFeed(settings.events_db.with_name("weekly-papers.json"))
     chats = ChatStore(settings.events_db.with_name("chats.sqlite3"), events)
     previews = PreviewCache(settings.redis_url)
+    discovery = Discovery()
     app = Flask(__name__)
+    catalog = None
+    if settings.postgres_dsn:
+        from catalog_store import CatalogStore, STORE_ERRORS
+        catalog = CatalogStore(settings.postgres_dsn, settings.views_redis_url)
+        app.extensions["catalog"] = catalog
     hosts = ["localhost", "127.0.0.1", "[::1]"]
     if settings.public_url:
         public = urlsplit(settings.public_url)
@@ -101,11 +112,128 @@ def create_app(settings: Settings | None = None):
     @app.get("/")
     def index():
         chat_owner()
-        return render_template("index.html")
+        return render_template("index.html", indexed_search=catalog is not None)
+
+    tickets = URLSafeTimedSerializer(token_hex(32), salt="article-import")
+
+    def article_ticket(item):
+        return tickets.dumps([item.title, item.url, item.authors, item.doi, item.arxiv, item.pdfs[:3]])
+
+    @app.get("/api/articles/suggestions")
+    def report_suggestions():
+        query = " ".join(request.args.get("q", "").split())
+        if not 2 <= len(query) <= 160 or "\x00" in query:
+            return jsonify([])
+        links = []
+        for paper in discovery.suggestions(query):
+            ref = REPORTS.get(paper.arxiv)
+            term = ref.subject if ref else paper.title[:160]
+            links.append({"title": paper.title, "url": url_for("articles", q=term)})
+        return jsonify(links)
+
+    @app.get("/articles")
+    def articles():
+        query = " ".join(request.args.get("q", "").split())
+        source = request.args.get("source", "")
+        if source and source not in SITES:
+            return jsonify(error=t("Неизвестный источник.")), 400
+        if "q" not in request.args:
+            return render_template("articles.html", query="", sources=SITES, source=source)
+        if not 2 <= len(query) <= 160 or not any(c.isalnum() for c in query) or "\x00" in query:
+            return render_template("articles.html", query=query, sources=SITES, source=source,
+                                   error=t("Введите от 2 до 160 символов, включая буквы или цифры.")), 400
+
+        exact = request.args.get("exact") == "1"
+        checked = spelling(query, exact=exact)
+        subject, _ = model_query(checked.text)
+        ref = arxiv_ref(query) if source in ("", "arXiv") else ""
+        following = request.headers.get("X-Article-Update", 0, type=int)
+        known = library.catalog()
+        saved_ids = {re.sub(r"v\d+$", "", p.arxiv_id): p.file for p in known if p.arxiv_id}
+        saved_files = {p.file for p in known}
+        local = []
+        if not source or ref:
+            term = normalize(subject)
+            for paper in known:
+                base = re.sub(r"v\d+$", "", paper.arxiv_id)
+                if ref:
+                    if not base or base != re.sub(r"v\d+$", "", ref):
+                        continue
+                elif not term or term not in normalize(paper.title) and term not in normalize(paper.authors):
+                    continue
+                url = "https://arxiv.org/abs/" + base if base else url_for("pdf", name=paper.file)
+                local.append(Hit(paper.title, url, paper.authors, arxiv=base, file=paper.file))
+        results, failed, more = discovery.page(query, source, local={t("Моя библиотека"): local[:20]} if local else None,
+                                               follow=following, wait_all=request.args.get("complete") == "1", exact=exact)
+
+        def saved_file(item):
+            saved = item.file or saved_ids.get(item.arxiv)
+            if saved:
+                return saved
+            name = filename(item)
+            return name if name in saved_files else None
+
+        links = {name: SITES[name] + quote(subject, safe="") for name in failed}
+        template = "article_results.html" if following else "articles.html"
+        ranks = {paper.url: rank for rank, paper in enumerate(results)}
+        # Sort inside each section, never across different kinds of evidence.
+        originals = group_titles(p for p in results if p.original)
+        reports = group_titles(p for p in results if p.report and not p.original)
+        related = group_titles(p for p in results if not p.report and not p.original)
+        sections = [(t("Оригинальные работы"), originals), (t("Технические отчёты"), reports),
+                    (t("Статьи по теме") if originals or reports else t("Результаты поиска"), related)]
+        sections = [(label, groups) for label, groups in sections if groups]
+        html = render_template(template, query=query, sources=SITES, source=source, sections=sections,
+                               original_count=len(originals), report_count=sum(p.report for p in results),
+                               results=results, ranks=ranks, ticket=article_ticket, saved_file=saved_file, more=more,
+                               failed=links, ref=ref, checked=checked, exact=exact)
+        return html, 200, {"Cache-Control": "private, no-store", "Vary": "X-Article-Update"}
+
+    @app.post("/api/articles/import")
+    def import_article():
+        body = request.get_json(silent=True)
+        token = body.get("ticket") if isinstance(body, dict) else None
+        if not isinstance(token, str) or not 1 <= len(token) <= 16384:
+            return jsonify(error=t("Обнови результаты поиска и попробуй снова.")), 400
+        try:
+            title, url, authors, doi, ref, pdfs = tickets.loads(token, max_age=86400)
+        except BadData:
+            return jsonify(error=t("Обнови результаты поиска и попробуй снова.")), 400
+        try:
+            paper, created = import_paper(library, Hit(title, url, authors, doi=doi, arxiv=ref, pdfs=tuple(pdfs)))
+        except NoFullText:
+            return jsonify(error=t("Не удалось получить открытый PDF. Попробуй ещё раз или выбери файл с устройства.")), 404
+        except InvalidPDF as error:
+            return jsonify(error=t(str(error))), 422
+        return jsonify(paper=asdict(paper), created=created), 201 if created else 200
+
 
     @app.get("/api/papers")
     def papers():
-        return jsonify([asdict(paper) for paper in library.catalog()])
+        query = request.args.get("q", "").strip()
+        if len(query) > 160 or "\x00" in query:
+            return jsonify(error=t("Некорректный поисковый запрос.")), 400
+        totals = None
+        if catalog:
+            try:
+                if query:
+                    names = catalog.find(query)
+                    result = [asdict(paper) for name in names if (paper := library.inspect(name))]
+                    return jsonify(result), 200, {"X-Catalog-Search": "postgres"}
+                totals = catalog.totals()
+            except STORE_ERRORS as error:
+                app.logger.warning("Catalog fallback: %s", type(error).__name__)
+        text = query.casefold()
+        records = []
+        for paper in library.catalog():
+            if text and not any(text in field.casefold() for field in
+                                (paper.title, paper.authors, paper.arxiv_id, paper.file)):
+                continue
+            record = asdict(paper)
+            if totals is not None:
+                record["views"] = totals.get(paper.file, 0)
+            records.append(record)
+        return jsonify(records), 200, {"X-Catalog-Search": "local"} if query else {}
 
     @app.post("/api/papers")
     def upload():
@@ -182,18 +310,26 @@ def create_app(settings: Settings | None = None):
             return render_template("assistant_start.html", papers=[],
                                    error=t("Эта статья больше не доступна.")), 404
         chat_owner()
-        return render_template("assistant.html", paper=paper, ai_enabled=settings.ai_enabled)
+        if catalog and request.method == "GET":
+            try:
+                catalog.opened(paper.file)
+            except STORE_ERRORS as error:
+                app.logger.warning("View not recorded: %s", type(error).__name__)
+        return render_template("assistant.html", paper=paper, page_sizes=library.page_sizes(paper),
+                               ai_enabled=settings.ai_enabled, hybrid_enabled=settings.hybrid_enabled)
 
     @app.get("/papers/<name>/page/<int:number>.png")
     def pdf_page(name, number):
         result = library.page_preview(name, number)
         if result is None:
             raise NotFound
-        path, etag = result
+        path, revision = result
+        detail = request.args.get("quality") == "high"
+        etag = revision + ("-detail" if detail else "")
         if request.if_none_match.contains_weak(etag):
             response = Response(status=304)
         else:
-            data, cache_status = previews.get(path, number, etag)
+            data, cache_status = previews.get(path, number, revision, detail=detail)
             if data is None:
                 raise NotFound
             response = Response(data, mimetype="image/png")

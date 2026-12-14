@@ -1,7 +1,10 @@
 from pathlib import Path
+from struct import unpack
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+
+import pymupdf
 
 from config import Settings
 from test_web import article
@@ -72,6 +75,82 @@ class ChatsTest(unittest.TestCase):
         self.assertEqual(page.mimetype, "image/png")
         self.assertTrue(page.data.startswith(b"\x89PNG"))
         self.assertEqual(self.client.get("/papers/first.pdf/page/2.png").status_code, 404)
+
+    def test_enlarged_preview_is_rendered_from_pdf_and_cached_independently(self):
+        url = "/papers/first.pdf/page/1.png"
+        normal = self.client.get(url)
+        high = self.client.get(url + "?quality=high", headers={"If-None-Match": normal.headers["ETag"]})
+        self.assertEqual(high.status_code, 200)
+        self.assertEqual(high.mimetype, "image/png")
+        # PNG's IHDR contains the actual rendered width and height in pixels.
+        original_size = unpack(">II", normal.data[16:24])
+        enlarged_size = unpack(">II", high.data[16:24])
+        self.assertGreater(enlarged_size[0], original_size[0])
+        self.assertGreater(enlarged_size[1], original_size[1])
+        self.assertLessEqual(max(enlarged_size), 3200)
+        self.assertNotEqual(normal.headers["ETag"], high.headers["ETag"])
+        with patch("preview_cache.render_pdf_detail") as render:
+            cached = self.client.get(url + "?quality=high", headers={"If-None-Match": high.headers["ETag"]})
+            self.assertEqual(cached.status_code, 304)
+            render.assert_not_called()
+        self.assertEqual(self.client.get(url + "?quality=9999").data, normal.data)
+        self.assertEqual(self.client.get("/papers/first.pdf/page/2.png?quality=high").status_code, 404)
+
+    def test_continuous_reader_reserves_mixed_pages_without_fetching_all_images(self):
+        with pymupdf.open() as doc:
+            doc.new_page(width=400, height=600)
+            doc.new_page(width=500, height=720).set_rotation(90)
+            doc.new_page(width=900, height=500)
+            doc.save(self.settings.pdf_dir / "mixed.pdf")
+        with patch("preview_cache.render_pdf_page") as render:
+            html = self.client.get("/assistant/mixed.pdf").get_data(as_text=True)
+            render.assert_not_called()
+        stack = html.split('id="pdf-pages">')[1].split('<footer')[0]
+        self.assertEqual(stack.count('class="pdf-sheet"'), 3)
+        self.assertIn('width="400" height="600"', stack)
+        self.assertIn('width="720" height="500"', stack)
+        self.assertIn('width="900" height="500"', stack)
+        self.assertEqual(stack.count('src="'), 1)
+        self.assertIn('src="/papers/mixed.pdf/page/1.png"', stack)
+        self.assertIn('Страница 3 из PDF', stack)
+        self.assertEqual(self.client.get("/papers/mixed.pdf/page/3.png").status_code, 200)
+
+    def test_new_chat_only_in_conversation_header_and_shared_preview_for_all_pages(self):
+        html = self.client.get("/assistant/first.pdf").get_data(as_text=True)
+        sidebar, conversation = html.split('<section id="conversation"')
+        self.assertNotIn("Новый чат", sidebar.split('<aside id="threads"')[1])
+        self.assertIn('id="new-chat"', conversation.split("</header>")[0])
+        self.assertEqual(html.count('id="new-chat"'), 1)
+        self.assertEqual(html.count('<dialog id="page-preview"'), 1)
+        preview = html.split('<dialog id="page-preview"')[1].split("</dialog>")[0]
+        self.assertIn('id="preview-fit"', preview)
+        self.assertIn('id="preview-width"', preview)
+        self.assertIn('aria-label="Закрыть просмотр"', preview)
+        self.assertNotIn('src="', preview)
+
+    def test_assistant_controls_in_both_languages(self):
+        url = "/assistant/first.pdf"
+        russian = self.client.get(url).get_data(as_text=True)
+        self.assertIn('aria-label="Увеличить PDF"', russian)
+        self.assertIn('id="collapse-threads"', russian)
+        self.assertIn('Скрыть чаты', russian)
+        self.assertLess(russian.index('id="pdf-page"'), russian.index('<footer class="document-toolbar">'))
+        toolbar = russian.split('<footer class="document-toolbar">')[1].split('</footer>')[0]
+        for control in ("document-title", "page-number", "zoom-in", "fit-width", "open-pdf", "expand-pdf"):
+            self.assertIn(f'id="{control}"', toolbar)
+        self.assertIn('aria-controls="threads"', russian)
+        self.assertIn('aria-label="Ширина чата и PDF"', russian)
+        self.assertIn('aria-label="Размер поля ввода"', russian)
+        self.client.get("/language/en")
+        english = self.client.get(url).get_data(as_text=True)
+        self.assertIn('aria-label="Zoom in on PDF"', english)
+        self.assertIn('Hide chats', english)
+        self.assertIn('aria-label="Increase chat text size"', english)
+        self.assertIn('aria-label="Question box size"', english)
+        self.assertIn('>Fit width</button>', english)
+        self.assertIn('title="Enlarge page"', english)
+        self.assertIn('aria-label="Close preview"', english)
+        self.assertIn('>Fit page</button>', english)
 
     def test_weekly_discussion_opens_the_imported_paper(self):
         from weekly import WeeklyFeed

@@ -24,6 +24,13 @@ class Settings:
     openrouter_key: str = ""
     openrouter_model: str = DEFAULT_OPENROUTER_MODEL
     redis_url: str = ""
+    postgres_dsn: str = ""
+    views_redis_url: str = ""
+    remote_rag: bool = True
+
+    @property
+    def hybrid_enabled(self) -> bool:
+        return bool(self.openrouter_key and self.remote_rag)
 
     @property
     def ai_enabled(self) -> bool:
@@ -49,5 +56,8 @@ class Settings:
             public_url=os.getenv("SCIENCEHELPY_PUBLIC_URL", "").rstrip("/"),
             openrouter_key=openrouter_setting("OPENROUTER_API_KEY"),
             openrouter_model=openrouter_setting("OPENROUTER_MODEL") or DEFAULT_OPENROUTER_MODEL,
+            remote_rag=os.getenv("SCIENCEHELPY_REMOTE_RAG", "1").strip().lower() in {"1", "true", "yes", "on"},
             redis_url=os.getenv("SCIENCEHELPY_REDIS_URL", "").strip(),
+            views_redis_url=os.getenv("SCIENCEHELPY_VIEWS_REDIS_URL", "").strip(),
+            postgres_dsn=os.getenv("SCIENCEHELPY_POSTGRES_DSN", "").strip(),
         )

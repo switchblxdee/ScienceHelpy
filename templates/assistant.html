@@ -10,11 +10,17 @@
   <script src="{{ url_for('static', filename='theme.js') }}"></script>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='assistant.css') }}">
+  <script defer src="{{ url_for('static', filename='workspace.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='reader.js') }}"></script>
   <script defer src="{{ url_for('static', filename='assistant.js') }}"></script>
 </head>
 <body class="assistant-page">
   <header class="workspace-header">
     <a href="{{ url_for('index') }}" class="brand"><span class="brand-mark" aria-hidden="true">S</span>ScienceHelpy</a>
+    <button id="toggle-threads" class="button masthead-button" type="button" aria-controls="threads" aria-expanded="true" title="{{ t('Скрыть список чатов') }}">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="1"/><path d="M8 3v14"/></svg>
+      <span>{{ t('Скрыть чаты') }}</span>
+    </button>
     <div class="header-actions">
       {% include "language.html" %}
       {% include "theme_toggle.html" %}
@@ -27,19 +33,37 @@
     <button type="button" data-panel="document" aria-pressed="false">PDF</button>
   </nav>
   <main id="workspace" data-paper="{{ paper.file }}" data-pages="{{ paper.page_count }}" data-active-panel="conversation">
-    <aside class="thread-panel" aria-labelledby="thread-title">
-      <div class="thread-header">
+    <aside id="threads" class="thread-panel" aria-labelledby="thread-title">
+      <div class="thread-heading">
         <h2 id="thread-title">{{ t('Чаты по статье') }}</h2>
-        <button class="button primary" type="button" id="new-chat">＋ {{ t('Новый чат') }}</button>
+        <button type="button" class="button outline" id="collapse-threads" aria-controls="threads"
+                aria-label="{{ t('Скрыть список чатов') }}" title="{{ t('Скрыть список чатов') }}">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4l-6 6 6 6m6-12-6 6 6 6"/></svg>
+        </button>
       </div>
       <p id="threads-status" class="notice" role="status">{{ t('Загружаем чаты…') }}</p>
       <nav aria-label="{{ t('Сохранённые чаты') }}"><ul id="thread-list"></ul></nav>
     </aside>
-    <section class="conversation-panel" aria-labelledby="paper-title">
+    <section id="conversation" class="conversation-panel" aria-labelledby="paper-title">
       <header class="conversation-header">
-        {% if paper.arxiv_id %}<span class="badge">arXiv:{{ paper.arxiv_id }}</span>{% endif %}
+        <div class="conversation-tools">
+          <button type="button" class="button outline" id="new-chat" disabled>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14M3 10h14"/></svg>
+            {{ t('Новый чат') }}
+          </button>
+          <div class="scale-controls" role="group" aria-label="{{ t('Размер текста в чате') }}">
+            <button type="button" id="chat-smaller" aria-label="{{ t('Уменьшить текст в чате') }}" title="{{ t('Уменьшить текст в чате') }}">A−</button>
+            <button type="button" id="chat-size" title="{{ t('Сбросить размер текста') }}">100%</button>
+            <button type="button" id="chat-larger" aria-label="{{ t('Увеличить текст в чате') }}" title="{{ t('Увеличить текст в чате') }}">A+</button>
+          </div>
+        </div>
         <h1 id="paper-title">{{ paper.title }}</h1>
-        {% if paper.authors %}<p>{{ paper.authors }}</p>{% endif %}
+        {% if paper.arxiv_id or paper.authors %}
+        <div class="paper-meta">
+          {% if paper.arxiv_id %}<span class="badge">arXiv:{{ paper.arxiv_id }}</span>{% endif %}
+          {% if paper.authors %}<p>{{ paper.authors }}</p>{% endif %}
+        </div>
+        {% endif %}
       </header>
       <div class="chat-scroll" id="chat-scroll">
         <div id="welcome" class="welcome">
@@ -64,30 +88,86 @@
       </div>
       <form id="ask-form" class="composer">
         <p id="chat-error" class="notice" role="status" hidden></p>
-        <div class="composer-row">
+        <div class="question-box" id="question-box">
           <textarea id="question" maxlength="1500" minlength="3" rows="2" required aria-label="{{ t('Вопрос по статье') }}" placeholder="{{ t('Задай вопрос по статье…') }}"></textarea>
-          <button id="send" type="submit" class="button primary">{{ t('Отправить') }}</button>
+          {% for edge in ['n', 'e', 'w', 's', 'ne', 'nw', 'se', 'sw'] %}
+          <span data-edge="{{ edge }}" title="{{ t('Потяни, чтобы изменить размер поля. Двойной щелчок вернёт исходный размер.') }}"
+                {% if edge == 'n' %}role="separator" aria-controls="question" aria-label="{{ t('Размер поля ввода') }}" tabindex="0"{% else %}aria-hidden="true"{% endif %}></span>
+          {% endfor %}
         </div>
+        <button id="send" type="submit" class="button primary">{{ t('Отправить') }}</button>
+        {% if hybrid_enabled %}
+        <p class="model-info remote-search">{{ t('Для смыслового поиска текст этой статьи передаётся в OpenRouter.') }}</p>
+        {% else %}
         <p class="model-info">{{ t('Ответы ИИ по выбранной статье. Проверяй выводы по PDF.' if ai_enabled else 'Поиск по PDF · для ответов ИИ подключи OpenRouter, Ollama или Groq.') }}</p>
+        {% endif %}
       </form>
     </section>
-    <section class="document-panel" aria-labelledby="document-title">
-      <header class="document-header">
-        <h2 id="document-title">{{ t('PDF статьи') }}</h2>
-        <a href="{{ url_for('pdf', name=paper.file) }}" target="_blank" rel="noopener" id="open-pdf">{{ t('Открыть оригинал') }}</a>
-      </header>
-      <form id="page-form" class="page-controls" aria-label="{{ t('Навигация по PDF') }}">
-        <button type="button" class="button outline" id="previous-page" aria-label="{{ t('Предыдущая страница') }}" disabled>‹</button>
-        <label for="page-number">{{ t('Страница') }}</label>
-        <input type="number" inputmode="numeric" id="page-number" min="1" max="{{ paper.page_count }}" value="1">
-        <span>{{ t('из') }} {{ paper.page_count }}</span>
-        <button type="button" class="button outline" id="next-page" aria-label="{{ t('Следующая страница') }}" {% if paper.page_count == 1 %}disabled{% endif %}>›</button>
-      </form>
-      <div class="document-scroll" id="document-scroll">
-        <p id="page-error" class="notice" role="status" hidden>{{ t('Не удалось показать страницу. PDF доступен по ссылке «Открыть оригинал».') }}</p>
-        <img id="pdf-page" alt="{{ t('Страница {page} из PDF', page=1) }}" width="700" height="990" src="{{ url_for('pdf_page', name=paper.file, number=1) }}">
+    <div id="panel-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="conversation document"
+         aria-label="{{ t('Ширина чата и PDF') }}" title="{{ t('Потяни, чтобы изменить ширину. Двойной щелчок вернёт исходный размер.') }}"></div>
+    <section id="document" class="document-panel" aria-labelledby="document-title">
+      <div class="document-scroll" id="document-scroll" tabindex="0" role="region" aria-labelledby="document-title"
+           aria-keyshortcuts="Enter" aria-description="{{ t('Нажми на страницу или нажми Enter, чтобы увеличить её.') }}">
+        <div id="pdf-pages">
+          {% for width, height in page_sizes %}
+          <div class="pdf-sheet" data-page="{{ loop.index }}">
+            <img {% if loop.first %}id="pdf-page" src="{{ url_for('pdf_page', name=paper.file, number=1) }}" {% endif %}alt="{{ t('Страница {page} из PDF', page=loop.index) }}"
+                 title="{{ t('Увеличить страницу') }}" draggable="false" decoding="async" width="{{ width }}" height="{{ height }}">
+          </div>
+          {% endfor %}
+        </div>
       </div>
+      <footer class="document-toolbar">
+        <h2 id="document-title">{{ t('PDF статьи') }}</h2>
+        <form id="page-form" class="page-controls" aria-label="{{ t('Навигация по PDF') }}">
+          <div class="page-navigation">
+            <button type="button" class="button outline" id="previous-page" aria-label="{{ t('Предыдущая страница') }}" disabled>‹</button>
+            <label for="page-number">{{ t('Страница') }}</label>
+            <input type="number" inputmode="numeric" id="page-number" min="1" max="{{ paper.page_count }}" value="1">
+            <span>{{ t('из') }} {{ paper.page_count }}</span>
+            <button type="button" class="button outline" id="next-page" aria-label="{{ t('Следующая страница') }}" {% if paper.page_count == 1 %}disabled{% endif %}>›</button>
+          </div>
+          <div class="scale-controls" role="group" aria-label="{{ t('Масштаб PDF') }}">
+            <button type="button" id="zoom-out" title="{{ t('Уменьшить PDF') }}" aria-label="{{ t('Уменьшить PDF') }}">−</button>
+            <output id="zoom-value">100%</output>
+            <button type="button" id="zoom-in" title="{{ t('Увеличить PDF') }}" aria-label="{{ t('Увеличить PDF') }}">+</button>
+            <button type="button" id="fit-width">{{ t('По ширине') }}</button>
+          </div>
+        </form>
+        <div class="document-actions">
+          <a href="{{ url_for('pdf', name=paper.file) }}" target="_blank" rel="noopener" id="open-pdf"
+             title="{{ t('Открыть оригинал') }}" aria-label="{{ t('Открыть оригинал') }}">
+            <span>{{ t('Открыть оригинал') }}</span>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 4H3v13h13v-5M10 10l7-7m-6 0h6v6"/></svg>
+          </a>
+          <button id="expand-pdf" class="button outline" type="button" aria-pressed="false" title="{{ t('Развернуть PDF') }}" aria-label="{{ t('Развернуть PDF') }}">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path class="expand" d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/>
+              <path class="restore" d="M8 3v5H3m14 0h-5V3m0 14v-5h5M3 12h5v5"/>
+            </svg>
+          </button>
+        </div>
+      </footer>
     </section>
   </main>
+  <dialog id="page-preview" aria-labelledby="preview-title">
+    <div id="preview-scroll" tabindex="0" autofocus role="region" aria-labelledby="preview-title">
+      <img id="preview-image" alt="" draggable="false" decoding="async" title="{{ t('Закрыть просмотр') }}">
+    </div>
+    <footer class="preview-tools">
+      <h2 id="preview-title"></h2>
+      <div class="scale-controls" role="group" aria-label="{{ t('Масштаб PDF') }}">
+        <button type="button" id="preview-out" aria-label="{{ t('Уменьшить PDF') }}">−</button>
+        <output id="preview-zoom">100%</output>
+        <button type="button" id="preview-in" aria-label="{{ t('Увеличить PDF') }}">+</button>
+        <button type="button" id="preview-fit">{{ t('Целиком') }}</button>
+        <button type="button" id="preview-width">{{ t('По ширине') }}</button>
+      </div>
+      <button type="button" id="preview-close" class="button outline" aria-label="{{ t('Закрыть просмотр') }}" title="{{ t('Закрыть просмотр') }} (Esc)">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4l12 12M4 16L16 4"/></svg>
+        <span>{{ t('Закрыть') }}</span>
+      </button>
+    </footer>
+  </dialog>
 </body>
 </html>

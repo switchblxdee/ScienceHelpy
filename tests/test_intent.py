@@ -44,7 +44,8 @@ class IntentTests(unittest.TestCase):
             reply = self.research.ask("А зачем они это добавили?", "thread", "selected.pdf",
                                       (("Как в статье устроено позиционное кодирование?", "Авторы добавили кодирование."),))
         self.assertIn("позиционное кодирование", chat.call_args_list[0].args[0][-1]["content"])
-        self.library.search.assert_called_once_with("positional encoding motivation", "selected.pdf")
+        self.library.search.assert_called_once_with(
+            ("А зачем они это добавили?", "positional encoding motivation"), "selected.pdf", remote=None)
         self.assertEqual(reply["sources"], [source])
         self.assertIn("The method keeps positions distinct.", chat.call_args.args[0][-1]["content"])
 
@@ -61,3 +62,32 @@ class IntentTests(unittest.TestCase):
             result = self.research.ask("What are the results in this paper?", "thread", "selected.pdf")
         self.assertEqual(result["mode"], "generated")
         model.assert_called_once()
+
+    def test_quick_prompts_skip_classifier_and_use_bilingual_terms(self):
+        for question, term in [("О чём эта статья?", "abstract"),
+                               ("В чем основная идея метода?", "method"),
+                               ("Какие результаты получили авторы?", "results")]:
+            with self.subTest(question=question), patch.object(self.research, "_chat", return_value="Ответ [1]") as model:
+                self.library.search.return_value = [{"title": "Title", "page": 1, "text": "Evidence"}]
+                self.research.ask(question, "thread", "selected.pdf")
+                model.assert_called_once()
+                self.assertIn(term, " ".join(self.library.search.call_args.args[0]).split())
+                self.assertIn("Evidence", model.call_args.args[0][-1]["content"])
+
+    def test_fenced_route_and_repeated_query(self):
+        self.library.search.return_value = []
+        self.library.overview.return_value = []
+        with patch.object(self.research, "_chat", side_effect=[
+            '```json\n{"intent":"article","keywords":"attention"}\n```', "Ответ",
+        ]):
+            self.research.ask("attention", "thread", "selected.pdf", (("attention", "ответ"),))
+        self.library.search.assert_called_once_with(("attention",), "selected.pdf", remote=None)
+
+    def test_long_history_keeps_latest_pair_and_current_question(self):
+        history = tuple((str(i) * 1500, "a" * 2500) for i in range(3))
+        with patch.object(self.research, "_chat", return_value="Привет!") as model:
+            self.research.ask("Привет!", "thread", "selected.pdf", history)
+        messages = model.call_args.args[0]
+        self.assertEqual(len(messages), 4)
+        self.assertEqual(messages[1]["content"], history[-1][0])
+        self.assertIn("Привет!", messages[-1]["content"])

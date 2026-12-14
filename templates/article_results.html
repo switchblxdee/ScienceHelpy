@@ -1,0 +1,105 @@
+{% macro card(paper) %}
+  {% set saved = saved_file(paper) %}
+  <article class="card">
+    <div class="record">
+      <div class="card-meta">
+        {% if paper.year %}<span class="badge">{{ paper.year }}</span>{% endif %}
+        {% if paper.official_report %}
+          <span class="badge">{{ t('Официальный отчёт') }}</span>
+        {% elif paper.report %}
+          <span class="badge">{{ t('Техотчёт') }}</span>
+        {% endif %}
+        <span>{{ paper.sources|join(' · ') }}</span>
+        {% if paper.citations is not none %}<span>{{ t('Цитирований: {count}', count=paper.citations) }}</span>{% endif %}
+      </div>
+      <h3><a href="{{ paper.url }}" target="_blank" rel="noopener noreferrer">{{ paper.title }}</a></h3>
+      {% if paper.authors %}<p class="authors">{{ paper.authors }}</p>{% endif %}
+      {% if paper.abstract %}<details><summary>{{ t('Аннотация') }}</summary><p>{{ paper.abstract }}</p></details>{% endif %}
+    </div>
+    <div class="card-actions" {% if not saved %}data-ticket="{{ ticket(paper) }}"{% endif %}>
+      {% if saved %}
+        <a class="button primary" href="{{ url_for('assistant_paper', name=saved) }}">{{ t('Обсудить с ИИ') }}</a>
+        <a class="button outline" href="{{ url_for('pdf', name=saved) }}" target="_blank" rel="noopener">{{ t('Открыть PDF') }}</a>
+      {% else %}
+        <button class="button primary" data-action="chat" type="button">{{ t('Обсудить с ИИ') }}</button>
+        {% if paper.arxiv %}
+          <a class="button outline" href="https://arxiv.org/pdf/{{ paper.arxiv }}" target="_blank" rel="noopener noreferrer">{{ t('Открыть PDF') }} ↗</a>
+          <button type="button" class="button outline" data-action="save" data-save="{{ paper.arxiv }}">{{ t('Сохранить PDF') }}</button>
+        {% else %}
+          <button class="button outline" type="button" data-action="pdf">{{ t('Открыть PDF') if paper.pdfs else t('Найти PDF') }}</button>
+        {% endif %}
+      {% endif %}
+      {% if paper.url.startswith('https://') %}
+        <a class="quiet-link" href="{{ paper.url }}" target="_blank" rel="noopener noreferrer">{{ t('К статье') }} ↗</a>
+      {% endif %}
+    </div>
+    {% if not saved %}
+      <div class="import-status" hidden>
+        <span role="status"></span>
+        <label hidden>{{ t('Выбрать PDF для обсуждения') }} <input type="file" accept="application/pdf,.pdf"></label>
+      </div>
+    {% endif %}
+  </article>
+{% endmacro %}
+
+    {% if more %}
+      <p class="search-progress" role="status" data-remaining="{{ more }}">{{ t('Проверяем остальные каталоги…') if results else t('Ищем статьи…') }}</p>
+      <noscript><a href="{{ url_for('articles', q=query, source=source, complete=1, exact=1 if exact else none) }}">{{ t('Дождаться всех результатов') }}</a></noscript>
+    {% endif %}
+    {% if source and not more and not original_count and not report_count and not ref %}
+      <p class="notice"><a href="{{ url_for('articles', q=query, exact=1 if exact else none) }}">{{ t('Искать техотчёты во всех каталогах') }}</a></p>
+    {% endif %}
+    {% if results %}
+      <div class="section-head">
+        <div>
+          <h2>{{ sections[0][0] }}</h2>
+          <p>{{ t('В выдаче: {count}', count=results|length) }}{% if original_count %} · {{ t('Оригинальных работ: {count}', count=original_count) }}{% elif report_count %} · {{ t('Техотчётов: {count}', count=report_count) }}{% endif %}</p>
+        </div>
+        <select id="sort-papers" aria-label="{{ t('Сортировка') }}" hidden>
+          <option value="year">{{ t('По году, затем по цитированиям') }}</option>
+          <option value="rank">{{ t('По релевантности') }}</option>
+          <option value="citations">{{ t('По цитируемости') }}</option>
+        </select>
+      </div>
+      <div id="found-papers">
+        {% for label, groups in sections %}
+          <section class="result-section">
+            {% if not loop.first %}<h2 class="related-title">{{ label }}</h2>{% endif %}
+            <ol class="cards">
+              {% for group in groups %}
+                {% set paper = group[0] %}
+                <li class="result-group" data-rank="{{ ranks[paper.url] }}" data-year="{{ paper.year or 0 }}" data-citations="{{ paper.citations if paper.citations is not none else -1 }}">
+                  {{ card(paper) }}
+                  {% if group|length > 1 %}
+                    <details class="other-works">
+                      <summary>{{ t('Другие работы с таким названием ({count})', count=group|length - 1) }}</summary>
+                      {% for other in group[1:] %}{{ card(other) }}{% endfor %}
+                    </details>
+                  {% endif %}
+                </li>
+              {% endfor %}
+            </ol>
+          </section>
+        {% endfor %}
+      </div>
+      <button class="button outline" type="button" id="more-results" hidden>{{ t('Показать ещё') }}</button>
+    {% elif not more and not (ref and failed) and failed|length < (1 if source else sources|length) %}
+      <p role="status">{{ t('Совпадений нет. Попробуй другую формулировку или выбери все источники.') }}</p>
+    {% endif %}
+    {% if ref and failed %}
+      <div class="search-notice" role="status">
+        {{ t('Каталог arXiv не ответил. Открыть статью напрямую') }}
+        <a href="https://arxiv.org/abs/{{ ref }}" target="_blank" rel="noopener noreferrer">arXiv:{{ ref }} ↗</a>
+      </div>
+    {% elif failed %}
+      <div class="search-notice" role="status">
+        {% if not results and failed|length == (1 if source else sources|length) %}
+          {{ t('Каталоги временно недоступны. Попробуй ещё раз или открой поиск напрямую.') }}
+        {% else %}
+          {{ t('Часть каталогов не ответила. Открыть поиск напрямую') }}
+        {% endif %}
+        {% for name, url in failed.items() %}
+          <a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ name }} ↗</a>
+        {% endfor %}
+      </div>
+    {% endif %}

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>{{ t('Все статьи') }} · ScienceHelpy</title>
+  <link rel="icon" href="{{ url_for('static', filename='mark.svg') }}" type="image/svg+xml">
+  <script type="application/json" id="ui-strings">{{ ui_strings|tojson }}</script>
+  <script defer src="{{ url_for('static', filename='i18n.js') }}"></script>
+  <script src="{{ url_for('static', filename='theme.js') }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script defer src="{{ url_for('static', filename='articles.js') }}"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell nav">
+      <a href="{{ url_for('index') }}" class="brand"><span class="brand-mark" aria-hidden="true">S</span>ScienceHelpy</a>
+      <div class="header-actions">
+        {% include "language.html" %}
+        {% include "theme_toggle.html" %}
+      </div>
+    </div>
+  </header>
+  <main class="shell discovery">
+    <a class="back-library" href="{{ url_for('index') }}">← {{ t('Моя библиотека') }}</a>
+    <section class="archive-intro">
+      <h1>{{ t('Все статьи') }}</h1>
+      <p>{{ sources.keys()|join(' · ') }}</p>
+    </section>
+    <form action="{{ url_for('articles') }}" method="get" role="search" id="discovery-form">
+      <label for="article-query">{{ t('Поиск по научным каталогам') }}</label>
+      <div class="discovery-fields">
+        <input class="search" type="search" id="article-query" name="q" minlength="2" maxlength="160" required
+               placeholder="{{ t('Тема, название статьи, автор или arXiv ID') }}" value="{{ query }}">
+        <select name="source" aria-label="{{ t('Источник') }}">
+          <option value="">{{ t('Все источники') }}</option>
+          {% for name in sources %}
+          <option {% if source == name %}selected{% endif %}>{{ name }}</option>
+          {% endfor %}
+        </select>
+        <button class="button primary" type="submit">{{ t('Найти') }}</button>
+      </div>
+      <p class="notice">{{ t('Запрос получат выбранные каталоги. Для международных публикаций попробуй английские термины.') }}</p>
+      {% if not query %}
+        <div class="query-examples">{{ t('Например') }}
+          {% for example in ['Attention Is All You Need', 'graph neural networks', 'deep learning'] %}
+            <a href="{{ url_for('articles', q=example) }}">{{ example }}</a>
+          {% endfor %}
+        </div>
+      {% endif %}
+      <p id="search-pending" role="status" hidden>{{ t('Ищем статьи…') }}</p>
+    </form>
+    {% if error %}<p role="alert" class="notice">{{ error }}</p>{% endif %}
+    {% if checked and checked.text != query %}
+      <div class="search-notice correction" role="status">
+        <span>{{ t('Показаны результаты по запросу') }} <strong>«{{ checked.text }}»</strong></span>
+        <a href="{{ url_for('articles', q=query, source=source, exact=1) }}">{{ t('Искать без исправлений') }} «{{ query }}»</a>
+      </div>
+    {% endif %}
+    {% if checked and checked.suggestion %}
+      <p class="search-notice correction">{{ t('Возможно, вы искали') }}
+        <a href="{{ url_for('articles', q=checked.suggestion, source=source) }}">«{{ checked.suggestion }}»</a>
+      </p>
+    {% endif %}
+    <button class="button outline" type="button" id="apply-update" hidden>{{ t('Показать обновлённую выдачу') }}</button>
+    <div id="article-results">
+      {% if query and not error %}{% include "article_results.html" %}{% endif %}
+    </div>
+    <p id="update-status" class="notice" role="status" hidden></p>
+    <p class="notice discovery-info">{{ t('До 20 работ из каждого каталога. Данные PubMed поступают через Europe PMC.') }}</p>
+  </main>
+</body>
+</html>

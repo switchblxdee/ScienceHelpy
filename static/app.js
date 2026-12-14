@@ -5,6 +5,14 @@ const filter = byId("catalog-filter");
 const pdfPicker = byId("pdf");
 const pendingImports = new Map();
 let papers = [];
+let savedById = new Map();
+const rows = new WeakMap();
+const searchTerms = new WeakMap();
+
+function setPapers(items) {
+  papers = items;
+  savedById = new Map(items.filter(item => item.arxiv_id).map(item => [item.arxiv_id, item]));
+}
 let weekly = {papers: []};
 let libraryError = "";
 let weeklyError = "";
@@ -12,6 +20,9 @@ let lastFeedCheck = 0;
 let catalogReady = false;
 let feedReady = false;
 let expanded = false;
+let searchTimer;
+let searchRequest;
+let searchResults;
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -62,12 +73,16 @@ function dateLabel(value) {
 }
 
 function matches(paper, text) {
-  return [paper.title, paper.authors, paper.arxiv_id, paper.id, paper.file].some(
-    (value) => value && value.toLocaleLowerCase().includes(text));
+  if (!text) return true;
+  if (!searchTerms.has(paper)) {
+    searchTerms.set(paper, [paper.title, paper.authors, paper.arxiv_id, paper.id, paper.file]
+      .filter(Boolean).join("\n").toLocaleLowerCase());
+  }
+  return searchTerms.get(paper).includes(text);
 }
 
 function savedWeekly(paper) {
-  return papers.find((saved) => saved.arxiv_id === paper.id);
+  return savedById.get(paper.id);
 }
 
 function discussionLink(file) {
@@ -100,12 +115,11 @@ function voteLabel(count) {
   return uiLanguage === "en" ? (plural === "one" ? "vote" : "votes") : votesLabels[plural];
 }
 
-function weeklyCard(paper, entering) {
-  const card = node("li", "", entering ? "card enter" : "card");
+function weeklyCard(paper, saved) {
+  const card = node("li", "", "card");
   const meta = node("div", "", "card-meta");
   meta.append(node("span", "arXiv:" + paper.id, "badge"),
               node("span", `${paper.upvotes} ${voteLabel(paper.upvotes)} · ${paper.comments} ${uiLanguage === "en" ? "comments" : "комм."}`));
-  const saved = savedWeekly(paper);
   const save = button(saved ? tr("В библиотеке") : tr("Сохранить"), async () => {
     save.disabled = true;
     save.textContent = tr("Загрузка PDF…");
@@ -132,7 +146,8 @@ function weeklyCard(paper, entering) {
 function libraryRow(paper) {
   const row = node("li", "", "library-row");
   const description = node("div");
-  description.append(node("p", `${paper.arxiv_id ? "arXiv:" + paper.arxiv_id : tr("Локальный PDF")} · ${tr("{count} стр.", {count: paper.page_count})}`, "card-meta"),
+  const views = Number.isInteger(paper.views) ? " · " + tr("Открытий в помощнике: {count}", {count: paper.views}) : "";
+  description.append(node("p", `${paper.arxiv_id ? "arXiv:" + paper.arxiv_id : tr("Локальный PDF")} · ${tr("{count} стр.", {count: paper.page_count})}${views}`, "card-meta"),
                      articleTitle(paper, pdfUrl(paper.file)));
   if (paper.authors) description.append(node("p", paper.authors, "authors"));
   const actions = node("div", "", "card-actions");
@@ -142,9 +157,35 @@ function libraryRow(paper) {
   return row;
 }
 
+// Keep unchanged DOM nodes, including focus and pending downloads.
+function syncList(list, items, build, animate) {
+  let cursor = list.firstElementChild;
+  for (const paper of items) {
+    const saved = build === weeklyCard ? savedWeekly(paper) : null;
+    let cached = rows.get(paper);
+    if (!cached || cached.saved !== saved) {
+      cached = {saved, row: build(paper, saved)};
+      rows.set(paper, cached);
+    }
+    const row = cached.row;
+    if (row === cursor) {
+      cursor = cursor.nextElementSibling;
+    } else {
+      row.classList.toggle("enter", animate && !row.isConnected);
+      list.insertBefore(row, cursor);
+    }
+  }
+  while (cursor) {
+    const next = cursor.nextElementSibling;
+    cursor.remove();
+    cursor = next;
+  }
+}
+
 function renderCatalog(animateCards = false) {
   const text = filter.value.trim().toLocaleLowerCase();
-  const selected = papers.filter((paper) => matches(paper, text));
+  const selected = searchResults?.query === text
+    ? searchResults.items : papers.filter((paper) => matches(paper, text));
   const trending = weekly.papers.filter((paper) => matches(paper, text));
   byId("library-status").textContent = libraryError || (!catalogReady
     ? tr("Загружаем статьи…") : text ? tr("Найдено: {count} из {total}", {count: selected.length, total: papers.length})
@@ -155,21 +196,21 @@ function renderCatalog(animateCards = false) {
   if (weekly.start && weekly.end) {
     byId("weekly-period").textContent = `${dateLabel(weekly.start)} — ${dateLabel(weekly.end)} · ${tr("Голоса и обсуждения")}`;
   }
-  byId("weekly-list").replaceChildren(...(expanded ? trending : trending.slice(0, 6)).map((paper) => weeklyCard(paper, animateCards)));
-  byId("library-list").replaceChildren(...selected.map(libraryRow));
+  syncList(byId("weekly-list"), expanded ? trending : trending.slice(0, 6), weeklyCard, animateCards);
+  syncList(byId("library-list"), selected, libraryRow, animateCards);
   byId("show-all").hidden = trending.length <= 6;
   byId("show-all").textContent = expanded ? tr("Свернуть подборку") : tr("Вся подборка ({count})", {count: trending.length});
 }
 
 async function loadLibrary() {
   try {
-    papers = await api("/api/papers");
+    setPapers(await api("/api/papers"));
     libraryError = "";
   } catch (error) {
     libraryError = error.message;
   } finally {
     catalogReady = true;
-    renderCatalog();
+    renderCatalog(true);
   }
 }
 
@@ -187,8 +228,12 @@ async function loadWeekly() {
 }
 
 function rememberPaper(paper) {
-  papers = [...papers.filter((item) => item.file !== paper.file), paper];
-  renderCatalog();
+  setPapers([...papers.filter((item) => item.file !== paper.file), paper]);
+  if (filter.value.trim()) searchCatalog();
+  else {
+    searchResults = null;
+    renderCatalog(true);
+  }
 }
 
 async function importWeekly(paper) {
@@ -206,7 +251,87 @@ async function importWeekly(paper) {
   return pendingImports.get(paper.id);
 }
 
-filter.addEventListener("input", () => renderCatalog());
+// Render literal matches immediately, then apply server ranking if available.
+function searchCatalog() {
+  clearTimeout(searchTimer);
+  searchRequest?.abort();
+  searchResults = null;
+  renderCatalog();
+  const query = filter.value.trim().toLocaleLowerCase();
+  if (!filter.hasAttribute("data-indexed") || query.length < 2) return;
+  const controller = new AbortController();
+  searchRequest = controller;
+  searchTimer = setTimeout(async () => {
+    try {
+      const result = await api("/api/papers?q=" + encodeURIComponent(query), {signal: controller.signal});
+      if (controller.signal.aborted || filter.value.trim().toLocaleLowerCase() !== query) return;
+      const byFile = new Map(papers.map(paper => [paper.file, paper]));
+      const items = result.map(paper => byFile.get(paper.file) ?? paper);
+      for (const paper of result) byFile.delete(paper.file);
+      // Include partial IDs and fresh uploads before the next background sync.
+      for (const paper of byFile.values()) {
+        if (matches(paper, query)) items.push(paper);
+      }
+      searchResults = {query, items};
+      renderCatalog();
+    } catch {
+      // The local substring filter remains usable offline.
+    }
+  }, 180);
+}
+
+const discover = document.querySelector(".discover-link");
+const catalogHelp = document.querySelector(".catalog-help");
+const suggestions = byId("report-suggestions");
+let suggestTimer;
+let suggestRequest;
+
+function updateDiscovery() {
+  const text = filter.value.trim();
+  clearTimeout(suggestTimer);
+  suggestRequest?.abort();
+  suggestions.hidden = true;
+  suggestions.replaceChildren();
+  catalogHelp.hidden = text.length < 2;
+  if (catalogHelp.hidden) return;
+  const controller = new AbortController();
+  suggestRequest = controller;
+  suggestTimer = setTimeout(async () => {
+    try {
+      // This endpoint reads the local report index only. No external API as you type.
+      const reports = await api("/api/articles/suggestions?" + new URLSearchParams({q: text}),
+                                {signal: controller.signal});
+      if (controller.signal.aborted || filter.value.trim() !== text || !reports.length) return;
+      suggestions.append(node("strong", tr("Оригинальные работы и техотчёты")));
+      for (const paper of reports) {
+        const anchor = node("a", paper.title);
+        anchor.href = paper.url;
+        suggestions.append(anchor);
+      }
+      suggestions.hidden = false;
+    } catch {
+      // Suggestions are optional; the local filter and full search remain available.
+    }
+  }, 160);
+}
+
+filter.addEventListener("input", () => { searchCatalog(); updateDiscovery(); });
+filter.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.isComposing && filter.value.trim().length >= 2) {
+    event.preventDefault();
+    discover.click();
+  }
+});
+for (const link of document.querySelectorAll("[data-discover]")) {
+  link.addEventListener("click", () => {
+    const text = filter.value.trim();
+    const params = text.length >= 2 ? new URLSearchParams({q: text}).toString() : "";
+    // The toolbar submits an explicit search. Navigation only prefills the form.
+    link.search = link === discover ? params : "";
+    link.hash = link === discover ? "" : params;
+  });
+}
+window.addEventListener("pageshow", updateDiscovery);
 byId("show-all").addEventListener("click", () => {
   expanded = !expanded;
   renderCatalog(expanded);

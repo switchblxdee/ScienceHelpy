@@ -4,18 +4,17 @@ const byId = (id) => document.getElementById(id);
 const workspace = byId("workspace");
 const question = byId("question");
 const chatScroll = byId("chat-scroll");
+const newChatButton = byId("new-chat");
 const paper = encodeURIComponent(workspace.dataset.paper);
 const apiBase = "/api/chats/" + paper;
-const pdfBase = "/papers/" + paper;
-const pageCount = Number(workspace.dataset.pages);
 const pending = new Map();
 let threads = [];
 let active = null;
 let selection = 0;
+let threadRequest;
 let loading = false;
 let creating = false;
 let initializing = true;
-let page = 1;
 let shownThread = null;
 let shownTurns = [];
 let shownProgress = "";
@@ -49,31 +48,6 @@ function setPanel(panel) {
   workspace.dataset.activePanel = panel;
   for (const control of document.querySelectorAll("[data-panel]")) {
     control.setAttribute("aria-pressed", String(control.dataset.panel === panel));
-  }
-}
-
-function showPage(number, fromChat = false) {
-  if (!Number.isInteger(number) || number < 1 || number > pageCount) {
-    byId("page-number").value = page;
-    return;
-  }
-  if (number !== page) {
-    page = number;
-    const image = byId("pdf-page");
-    image.hidden = false;
-    image.classList.remove("page-enter");
-    byId("page-error").hidden = true;
-    image.alt = tr("Страница {page} из PDF", {page});
-    image.src = `${pdfBase}/page/${page}.png`;
-    byId("document-scroll").scrollTop = 0;
-  }
-  byId("page-number").value = page;
-  byId("previous-page").disabled = page <= 1;
-  byId("next-page").disabled = page >= pageCount;
-  byId("open-pdf").href = `${pdfBase}#page=${page}`;
-  if (fromChat) {
-    setPanel("document");
-    byId("page-number").focus({preventScroll: true});
   }
 }
 
@@ -115,7 +89,10 @@ function replyBubble(turn) {
     const detail = node("details");
     const open = node("button", tr("Показать в PDF"), "source-page");
     open.type = "button";
-    open.addEventListener("click", () => showPage(source.page, true));
+    open.addEventListener("click", () => {
+      setPanel("document");
+      reader.openPage(source.page);
+    });
     detail.append(node("summary", tr("Страница {page}", {page: source.page})), node("p", source.text), open);
     item.append(detail);
     sources.append(item);
@@ -153,20 +130,31 @@ function renderConversation(animateReply = false) {
     if (current) {
       const waiting = bubble("reply", tr("Готовлю ответ…"));
       waiting.classList.add("waiting", "chat-arrival");
-      progress.append(bubble("user", current), waiting);
+      const sent = bubble("user", current);
+      sent.classList.add("chat-arrival");
+      progress.append(sent, waiting);
     }
     shownProgress = nextProgress;
   }
 
   if (replaceHistory || (followBottom && (added.length || progressChanged))) {
+    // Keep the start of long answers in view.
+    let top = chatScroll.scrollHeight;
+    if (animateReply && history.lastElementChild) {
+      const offset = history.lastElementChild.getBoundingClientRect().top - chatScroll.getBoundingClientRect().top;
+      top = Math.min(top, chatScroll.scrollTop + offset - 16);
+    }
     chatScroll.scrollTo({
-      top: chatScroll.scrollHeight,
+      top,
       behavior: !replaceHistory && !reducedMotion.matches ? "smooth" : "instant",
     });
   }
+  for (const control of document.querySelectorAll("[data-question]")) {
+    control.disabled = loading || creating || Boolean(current);
+  }
   question.disabled = loading || creating || Boolean(current);
   byId("send").disabled = question.disabled;
-  byId("new-chat").disabled = creating || initializing;
+  newChatButton.disabled = creating || initializing;
 }
 
 function updateUrl(thread, push = false) {
@@ -179,13 +167,15 @@ function updateUrl(thread, push = false) {
 }
 
 async function loadThread(id, push = false) {
+  threadRequest?.abort();
   const request = ++selection;
   message("chat-error", "");
+  threadRequest = new AbortController();
   loading = Boolean(id);
   active = null;
   renderConversation();
   try {
-    const thread = id ? await api(apiBase + "/" + encodeURIComponent(id)) : null;
+    const thread = id ? await api(apiBase + "/" + encodeURIComponent(id), {signal: threadRequest.signal}) : null;
     if (request !== selection) return;
     active = thread;
     updateUrl(thread, push);
@@ -207,6 +197,7 @@ function rememberThread(thread) {
 }
 
 async function createThread() {
+  threadRequest?.abort();
   const request = ++selection;
   creating = true;
   loading = false;
@@ -283,7 +274,10 @@ async function send(text) {
     pending.delete(thread.id);
     renderThreadList();
     renderConversation(animateReply);
-    if (active?.id === thread.id && workspace.dataset.activePanel === "conversation") question.focus({preventScroll: true});
+    if (active?.id === thread.id && workspace.dataset.activePanel === "conversation" &&
+        document.activeElement === document.body && matchMedia("(pointer: fine)").matches) {
+      question.focus({preventScroll: true});
+    }
   }
 }
 
@@ -310,7 +304,7 @@ for (const control of document.querySelectorAll("[data-panel]")) {
 for (const control of document.querySelectorAll("[data-question]")) {
   control.addEventListener("click", () => send(control.dataset.question));
 }
-byId("new-chat").addEventListener("click", newChat);
+newChatButton.addEventListener("click", newChat);
 byId("ask-form").addEventListener("submit", (event) => {
   event.preventDefault();
   send(question.value.trim());
@@ -325,17 +319,6 @@ window.addEventListener("popstate", () => {
   const requested = new URLSearchParams(location.search).get("chat");
   loadThread(requested);
 });
-byId("page-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  showPage(Number(byId("page-number").value));
-});
-byId("page-number").addEventListener("change", (event) => showPage(Number(event.target.value)));
-byId("previous-page").addEventListener("click", () => showPage(page - 1));
-byId("next-page").addEventListener("click", () => showPage(page + 1));
-byId("pdf-page").addEventListener("load", (event) => event.target.classList.add("page-enter"));
-byId("pdf-page").addEventListener("error", (event) => {
-  event.target.hidden = true;
-  byId("page-error").hidden = false;
-});
-
+setupWorkspace();
+const reader = setupReader();
 initialize();
